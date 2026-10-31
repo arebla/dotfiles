@@ -1,0 +1,4 @@
+[package]
+name = "gurgullo"
+version = "0.1.0"
+entrypoint = "gurgullo_theme.typ"

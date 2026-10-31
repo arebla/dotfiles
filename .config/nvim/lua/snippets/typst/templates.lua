@@ -62,4 +62,41 @@ s({ trig = "report", desc = "Report template" },
     ]],
     { i(1, "Title"), i(2, "Course name"), i(3, "Andrea"), i(4, ""), i(5), i(0) }
   )),
+
+s({ trig = "slides", desc = "Gurgullo template" },
+  fmta(
+    [[
+      // "$HOME/.local/share/typst/packages/local/gurgullo/0.1.0/gurgullo_theme.typ"
+
+      #import "@local/gurgullo:0.1.0": *
+      #import "@preview/numbly:0.1.0": numbly
+
+      #set text(font: "Manrope")
+
+      #show: gurgullo-theme.with(
+        aspect-ratio: "16-9",
+        footer: self =>> self.info.author,
+        navigation: "mini-slides",
+        footer-progress: false,
+        config-info(
+          title: [<>],
+          subtitle: [<>],
+          author: [<>],
+          date: datetime.today().display("[day].[month].[year]"),
+          institution: [],
+          contact: [],
+        ),
+      )
+
+      //#set heading(numbering: numbly("{1}.", default: "1.1"))
+
+      #title-slide()
+      //#title-slide(background: {
+      //  image("img/", width: 100%)
+      //  place(top + left, rect(width: 100%, height: 100%, fill: white.transparentize(100%)))
+      //})
+      <>
+    ]],
+    { i(1, "Title"), i(2, "Subtitle"), i(3, "Andrea"), i(0) }
+  )),
 }
