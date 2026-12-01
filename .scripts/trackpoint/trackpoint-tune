@@ -1,0 +1,434 @@
+#!/usr/bin/env python3
+"""Tune the TrackPoint on a ThinkPad P14s AMD Gen 1 (X11 + libinput).
+
+Requires the thinkpad-t14-amd-touchpad-dkms package for full speed: with the
+stock kernel the touchpad (LEN2064) stays in PS/2 mode and TrackPoint reports
+reach the kernel only about 33 times per second through the touchpad's
+pass-through. The package adds SMBus Host Notify on the AMD SMBus controller,
+the touchpad moves to RMI4 over SMBus, and the TrackPoint reports about 90
+times per second, as on Windows. `status` shows which mode is active.
+
+This tool configures, on top of that:
+
+1. Hardware: the Elan TrackPoint's own gain (sysfs "sensitivity", 0-255,
+   default 128) and its PS/2 report rate (sysfs "rate"), through a udev rule.
+   Raising the sensitivity scales motion inside the device, so the pointer
+   keeps 1-pixel resolution, unlike a coordinate matrix.
+2. Acceleration: "measured" is a libinput custom curve with the gain measured
+   on Windows on this laptop; "adaptive" and "flat" are libinput's own.
+3. TrackPoint middle-button mapping and touchpad options, in an Xorg snippet.
+
+Commands:
+  status                 show bus mode, sensitivity and libinput settings
+  apply [options]        apply settings live for this X session
+  tune                   interactive live tuning, then optional install
+  install [options]      make settings persistent (uses sudo)
+  uninstall              remove the persistent files (uses sudo)
+
+Options for apply/install:
+  --profile measured|adaptive|flat   (default: measured)
+  --speed FLOAT        overall speed; curve scale for "measured" (1.0 = Windows),
+                       libinput accel speed in [-1, 1] otherwise
+  --sensitivity INT    hardware sensitivity, 0-255
+  --rate HZ            PS/2 report rate: 40, 60, 80, 100 or 200
+  --dry-run            print what would be done
+
+Settings given as options are saved to ~/.config/trackpoint-tune.json and
+reused; without that file the DEFAULTS below apply.
+"""
+
+import argparse
+import glob
+import json
+import os
+import subprocess
+import sys
+import termios
+import tty
+
+CONFIG = os.path.expanduser("~/.config/trackpoint-tune.json")
+DEFAULTS = {
+    "profile": "measured", "speed": 1.05, "sensitivity": 255,
+    # PS/2 report rate of the TrackPoint in Hz.
+    "rate": 100,
+    # Middle TrackPoint button scrolls only; its click (paste) is disabled.
+    "trackpoint_buttons": "1 0 3",
+    "touchpad": {"natural_scroll": True, "tapping": True, "speed": 0.30},
+}
+
+UDEV_FILE = "/etc/udev/rules.d/90-trackpoint-tune.rules"
+XORG_FILE = "/etc/X11/xorg.conf.d/40-trackpoint-tune.conf"
+
+DRY_RUN = False
+
+
+# ---------------------------------------------------------------- helpers
+
+def run(cmd, check=True, capture=True):
+    if DRY_RUN and (cmd[0] == "sudo" or cmd[:2] in (["xinput", "set-prop"],
+                                                     ["xinput", "set-button-map"])):
+        print("  would run:", " ".join(cmd))
+        return ""
+    r = subprocess.run(cmd, text=True, capture_output=capture)
+    if check and r.returncode != 0:
+        sys.exit(f"command failed: {' '.join(cmd)}\n{r.stderr.strip()}")
+    return r.stdout if capture else ""
+
+
+def sudo_write(path, content):
+    if DRY_RUN:
+        print(f"  would write {path}:\n" + "".join("    " + l + "\n" for l in content.splitlines()))
+        return
+    subprocess.run(["sudo", "tee", path], input=content, text=True,
+                   stdout=subprocess.DEVNULL, check=True)
+    print(f"  wrote {path}")
+
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    try:
+        with open(CONFIG) as f:
+            cfg.update(json.load(f))
+    except (OSError, ValueError):
+        pass
+    if cfg["profile"] not in PROFILES:  # e.g. "windows", removed
+        cfg["profile"], cfg["speed"] = DEFAULTS["profile"], DEFAULTS["speed"]
+    return cfg
+
+
+def save_config(cfg):
+    if DRY_RUN:
+        return
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    with open(CONFIG, "w") as f:
+        json.dump(cfg, f, indent=2)
+
+
+def find_trackpoint_xinput():
+    out = run(["xinput", "list", "--name-only"], check=False)
+    for name in out.splitlines():
+        if "trackpoint" in name.lower():
+            return name.strip()
+    return None
+
+
+def find_touchpad_xinput():
+    # PS/2 mode: "SynPS/2 Synaptics TouchPad"; SMBus mode: "Synaptics TM3471-020".
+    out = run(["xinput", "list", "--name-only"], check=False)
+    for name in out.splitlines():
+        n = name.lower()
+        if "trackpoint" not in n and ("touchpad" in n or "synaptics" in n):
+            return name.strip()
+    return None
+
+
+def find_trackpoint_serio():
+    """Return the sysfs serio directory of the TrackPoint, or None."""
+    for d in glob.glob("/sys/bus/serio/devices/*"):
+        try:
+            if open(f"{d}/protocol").read().strip() == "TPPS/2":
+                return d
+        except OSError:
+            pass
+    return None
+
+
+def touchpad_mode():
+    """Return 'smbus' if the touchpad is on RMI4/SMBus, else 'ps2'."""
+    if glob.glob("/sys/bus/rmi4/devices/rmi4-*"):
+        return "smbus"
+    return "ps2"
+
+
+# ---------------------------------------------------- acceleration curve
+
+def measured_curve(speed):
+    """Gain measured on Windows on this laptop with trackpoint-probe.ps1
+    (pointer slider 20/20, "Enhance pointer precision" on, 1920x1080).
+
+    libinput samples a custom curve at input speeds x_i = i * step (counts
+    per ms) and maps each to an output speed (pixels per ms); the points
+    returned here are x_i * gain(x_i).
+
+    Two runs (757 windows of 100 ms) fit gain = 1.85 + 1.57 v pixels per
+    count for v = input speed in counts/ms, within 0.05 of the measured
+    mean from 0 to 1.0 counts/ms. Above 1.5 counts/ms there were too few
+    samples, so the gain is held at its 1.5 value instead of extrapolated.
+    `speed` scales the whole curve (1.0 = Windows).
+    """
+    step, n = 0.1, 32
+    pts = []
+    for i in range(n):
+        x = i * step
+        gain = (1.85 + 1.57 * min(x, 1.5)) * speed
+        pts.append(round(x * gain, 4))
+    return step, pts
+
+
+# Profiles implemented as a libinput custom curve; `speed` scales them.
+CURVES = {"measured": measured_curve}
+PROFILES = ["measured", "adaptive", "flat"]
+
+
+# ------------------------------------------------------------ live apply
+
+def apply_live(cfg, quiet=False):
+    dev = find_trackpoint_xinput()
+    if not dev:
+        sys.exit("no TrackPoint found in `xinput list`")
+
+    # Identity matrix: a 2x matrix multiplies deltas and skips pixels.
+    run(["xinput", "set-prop", dev, "Coordinate Transformation Matrix",
+         "1", "0", "0", "0", "1", "0", "0", "0", "1"])
+    run(["xinput", "set-button-map", dev] + cfg["trackpoint_buttons"].split())
+
+    tp, tcfg = find_touchpad_xinput(), cfg["touchpad"]
+    if tp:
+        run(["xinput", "set-prop", tp, "libinput Natural Scrolling Enabled",
+             str(int(tcfg["natural_scroll"]))])
+        run(["xinput", "set-prop", tp, "libinput Tapping Enabled", str(int(tcfg["tapping"]))])
+        run(["xinput", "set-prop", tp, "libinput Accel Speed", f"{tcfg['speed']:.3f}"])
+
+    prof = cfg["profile"]
+    if prof in CURVES:
+        step, pts = CURVES[prof](cfg["speed"])
+        run(["xinput", "set-prop", dev, "libinput Accel Profile Enabled", "0", "0", "1"])
+        run(["xinput", "set-prop", dev, "libinput Accel Custom Motion Step", str(step)])
+        run(["xinput", "set-prop", dev, "libinput Accel Custom Motion Points"] + [str(p) for p in pts])
+    else:
+        bits = {"adaptive": ["1", "0", "0"], "flat": ["0", "1", "0"]}[prof]
+        speed = max(-1.0, min(1.0, cfg["speed"]))
+        run(["xinput", "set-prop", dev, "libinput Accel Profile Enabled"] + bits)
+        run(["xinput", "set-prop", dev, "libinput Accel Speed", f"{speed:.3f}"])
+
+    set_serio_attr("rate", cfg["rate"], quiet)
+    set_serio_attr("sensitivity", cfg["sensitivity"], quiet)
+    if not quiet:
+        print(f"applied: profile={prof} speed={cfg['speed']:.2f} "
+              f"sensitivity={cfg['sensitivity']} rate={read_serio_attr('rate')} Hz")
+
+
+def read_serio_attr(name):
+    d = find_trackpoint_serio()
+    try:
+        return open(f"{d}/{name}").read().strip()
+    except (OSError, TypeError):
+        return "?"
+
+
+def set_serio_attr(name, value, quiet=False):
+    d = find_trackpoint_serio()
+    path = f"{d}/{name}" if d else None
+    if not path or not os.path.exists(path):
+        if not quiet:
+            print(f"  no TrackPoint sysfs attribute '{name}' found, skipped")
+        return
+    try:
+        with open(path) as f:
+            if int(f.read()) == value:
+                return
+    except (OSError, ValueError):
+        pass
+    if DRY_RUN:
+        print(f"  would write {value} to {path}")
+        return
+    try:
+        with open(path, "w") as f:
+            f.write(str(value))
+    except PermissionError:
+        subprocess.run(["sudo", "tee", path], input=str(value), text=True,
+                       stdout=subprocess.DEVNULL, check=True)
+
+
+# ------------------------------------------------------------- commands
+
+def cmd_status(_args):
+    mode = touchpad_mode()
+    print(f"Touchpad bus:      {mode}"
+          + ("  (PS/2 pass-through; install thinkpad-t14-amd-touchpad-dkms)" if mode == "ps2" else ""))
+    for d in glob.glob("/sys/bus/serio/devices/*"):
+        try:
+            proto = open(f"{d}/protocol").read().strip()
+        except OSError:
+            continue
+        if proto == "TPPS/2":
+            rate = open(f"{d}/rate").read().strip()
+            sens = open(f"{d}/sensitivity").read().strip()
+            print(f"TrackPoint:        {os.path.basename(d)} rate={rate} Hz sensitivity={sens}")
+    dev = find_trackpoint_xinput()
+    if dev:
+        props = run(["xinput", "list-props", dev], check=False)
+        for key in ("Coordinate Transformation Matrix", "Accel Profile Enabled (",
+                    "Accel Speed (", "Accel Custom Motion Step", "Accel Custom Motion Points"):
+            for line in props.splitlines():
+                if key in line and "Default" not in line:
+                    print("  " + line.strip())
+    for f in (UDEV_FILE, XORG_FILE):
+        print(f"{'installed' if os.path.exists(f) else 'missing  '}  {f}")
+    print(f"saved settings:    {load_config()}")
+
+
+def merged(args):
+    cfg = load_config()
+    for k in ("profile", "speed", "sensitivity", "rate"):
+        v = getattr(args, k, None)
+        if v is not None:
+            cfg[k] = v
+    if not 0 <= cfg["sensitivity"] <= 255:
+        sys.exit("sensitivity must be 0-255")
+    return cfg
+
+
+def cmd_apply(args):
+    cfg = merged(args)
+    apply_live(cfg)
+    save_config(cfg)
+
+
+def read_key():
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setraw(fd)
+        return sys.stdin.read(1)
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def cmd_tune(_args):
+    cfg = load_config()
+    profiles = PROFILES
+    help_text = ("  [ ]  speed -/+     { }  sensitivity -/+     p  next profile\n"
+                 "  h    rate 100/200 Hz                        r  reset\n"
+                 "  i    install and quit                       q  save and quit")
+    print("Move the TrackPoint while adjusting.\n" + help_text)
+    apply_live(cfg, quiet=True)
+    while True:
+        print(f"\r\033[K  profile={cfg['profile']:<8} speed={cfg['speed']:.2f} "
+              f"sensitivity={cfg['sensitivity']} rate={read_serio_attr('rate')} Hz",
+              end="", flush=True)
+        k = read_key()
+        if k in ("q", "\x03"):
+            break
+        if k == "i":
+            print()
+            save_config(cfg)
+            do_install(cfg)
+            return
+        if k == "[":
+            cfg["speed"] = round(cfg["speed"] - 0.05, 2)
+        elif k == "]":
+            cfg["speed"] = round(cfg["speed"] + 0.05, 2)
+        elif k == "{":
+            cfg["sensitivity"] = max(0, cfg["sensitivity"] - 10)
+        elif k == "}":
+            cfg["sensitivity"] = min(255, cfg["sensitivity"] + 10)
+        elif k == "h":
+            cfg["rate"] = 100 if cfg["rate"] == 200 else 200
+        elif k == "p":
+            cfg["profile"] = profiles[(profiles.index(cfg["profile"]) + 1) % len(profiles)]
+            cfg["speed"] = 1.0 if cfg["profile"] in CURVES else 0.0
+        elif k == "r":
+            cfg = dict(DEFAULTS)
+        else:
+            continue
+        if cfg["profile"] not in CURVES:
+            cfg["speed"] = max(-1.0, min(1.0, cfg["speed"]))
+        cfg["speed"] = max(0.05, cfg["speed"]) if cfg["profile"] in CURVES else cfg["speed"]
+        apply_live(cfg, quiet=True)
+    print()
+    save_config(cfg)
+    print("Settings saved; run `trackpoint-tune install` to keep them after reboot.")
+
+
+def xorg_snippet(cfg):
+    lines = [
+        'Section "InputClass"',
+        '    Identifier "TrackPoint (trackpoint-tune)"',
+        '    MatchIsPointer "on"',
+        '    MatchProduct "TrackPoint"',
+        '    MatchDriver "libinput"',
+        '    Option "TransformationMatrix" "1 0 0 0 1 0 0 0 1"',
+        f'    Option "ButtonMapping" "{cfg["trackpoint_buttons"]}"',
+    ]
+    if cfg["profile"] in CURVES:
+        step, pts = CURVES[cfg["profile"]](cfg["speed"])
+        lines += ['    Option "AccelProfile" "custom"',
+                  f'    Option "AccelStepMotion" "{step}"',
+                  f'    Option "AccelPointsMotion" "{" ".join(str(p) for p in pts)}"']
+    else:
+        lines += [f'    Option "AccelProfile" "{cfg["profile"]}"',
+                  f'    Option "AccelSpeed" "{max(-1.0, min(1.0, cfg["speed"])):.3f}"']
+    t = cfg["touchpad"]
+    onoff = lambda b: "on" if b else "off"
+    lines += [
+        "EndSection",
+        "",
+        'Section "InputClass"',
+        '    Identifier "Touchpad (trackpoint-tune)"',
+        '    MatchIsTouchpad "on"',
+        '    MatchDriver "libinput"',
+        f'    Option "NaturalScrolling" "{onoff(t["natural_scroll"])}"',
+        f'    Option "Tapping" "{onoff(t["tapping"])}"',
+        f'    Option "AccelSpeed" "{t["speed"]:.3f}"',
+        "EndSection",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def do_install(cfg):
+    print("Installing (sudo may ask for your password):")
+    sudo_write(UDEV_FILE,
+               "# trackpoint-tune: Elan TrackPoint report rate and hardware sensitivity\n"
+               'ACTION!="remove", SUBSYSTEM=="serio", ATTR{protocol}=="TPPS/2", '
+               f'ATTR{{rate}}="{cfg["rate"]}", ATTR{{sensitivity}}="{cfg["sensitivity"]}"\n')
+    sudo_write(XORG_FILE, xorg_snippet(cfg))
+    run(["sudo", "udevadm", "control", "--reload"])
+    save_config(cfg)
+
+    if touchpad_mode() == "ps2":
+        print("  note: the touchpad is in PS/2 mode; install thinkpad-t14-amd-touchpad-dkms "
+              "for full TrackPoint speed")
+    if not DRY_RUN:
+        subprocess.run(["sleep", "1"])
+        if find_trackpoint_xinput():
+            apply_live(cfg, quiet=True)
+    print("Done. Xorg reads the libinput snippet at the next login; the live "
+          "session already has the settings.")
+
+
+def cmd_install(args):
+    do_install(merged(args))
+
+
+def cmd_uninstall(_args):
+    for f in (UDEV_FILE, XORG_FILE):
+        if os.path.exists(f):
+            run(["sudo", "rm", "-f", f])
+            if not DRY_RUN:
+                print(f"  removed {f}")
+    print("Removed. Reboot to return to the default TrackPoint and libinput settings.")
+
+
+def main():
+    global DRY_RUN
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("apply", "install"):
+        p = sub.add_parser(name)
+        p.add_argument("--profile", choices=PROFILES)
+        p.add_argument("--speed", type=float)
+        p.add_argument("--sensitivity", type=int)
+        p.add_argument("--rate", type=int, choices=[40, 60, 80, 100, 200])
+        p.add_argument("--dry-run", action="store_true")
+    for name in ("status", "tune", "uninstall"):
+        sub.add_parser(name).add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+    DRY_RUN = args.dry_run
+    {"status": cmd_status, "apply": cmd_apply, "tune": cmd_tune,
+     "install": cmd_install, "uninstall": cmd_uninstall}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()
